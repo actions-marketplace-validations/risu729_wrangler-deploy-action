@@ -1,19 +1,30 @@
 amends
-  "https://raw.githubusercontent.com/risu729/hk-config/v1.1.0/presets.pkl"
+  "package://github.com/risu729/repo-checks/releases/download/v12.2.0/repo-checks@12.2.0#/presets.pkl"
 
 import
-  "https://raw.githubusercontent.com/risu729/hk-config/v1.1.0/helpers.pkl"
+  "package://github.com/risu729/repo-checks/releases/download/v12.2.0/repo-checks@12.2.0#/helpers.pkl"
 
 local picked =
-  helpers.pick(new Listing {
-    "github-actions"
-    "tombi"
-    "yaml"
-    "shfmt"
-    "shellcheck"
-    "mise"
-    "typos"
-    "hygiene"
-  })
+  helpers.withNativeOxfmt(
+    helpers.pick(new Listing {
+      "oxlint"
+      "oxfmt"
+      "github-actions"
+      "tombi"
+      "rumdl"
+      "ryl"
+      "shell"
+      "cf-config"
+      "mise"
+      "betterleaks"
+      "repository"
+      "renovate-policy"
+      "hygiene"
+      "hk-validate"
+      "pkl"
+    }),
+  )
 
-hooks = helpers.standardHooks(picked)
+steps = (picked) {
+  ["rumdl"] = helpers.markdown(helpers.technicalMarkdown, List())
+}

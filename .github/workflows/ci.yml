@@ -1,12 +1,12 @@
 name: CI
-on:
+'on':
   push:
     branches:
       - main
   pull_request:
     branches:
       - main
-  workflow_dispatch:
+  workflow_dispatch: {}
 permissions: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,47 +17,52 @@ defaults:
 jobs:
   lint:
     name: Lint
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Install mise
-        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        uses: jdx/mise-action@v5.7.1
         with:
-          version: 2026.9.12
+          version: 2026.12.20
       - name: Lint
         run: mise run check --lint
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
   test:
     name: Test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Install mise
-        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        uses: jdx/mise-action@v5.7.1
         with:
-          version: 2026.9.12
+          version: 2026.12.20
       - name: Test
         run: mise run test
-      - name: Use fake mise and Wrangler
-        run: echo "${GITHUB_WORKSPACE}/tests/fake-bin" >> "${GITHUB_PATH}"
+      - name: Use fake mise and cf
+        run: |-
+          echo "${GITHUB_WORKSPACE}/tests/fake-bin" >> "${GITHUB_PATH}"
+          mkdir -p tests/fixtures/worker/.cloudflare/output/v1
+          echo '{}' > tests/fixtures/worker/.cloudflare/output/v1/config.json
       - name: Test preview action
         id: preview
-        uses: ./ # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ yet.
+        uses: $/
         with:
           mode: preview-or-dry-run
           working-directory: tests/fixtures/worker
-          config: wrangler.jsonc
+          worker: worker
           preview-alias: pr-42
           cloudflare-account-id: account
           cloudflare-api-token: token
@@ -66,17 +71,18 @@ jobs:
           EFFECTIVE_MODE: ${{ steps.preview.outputs.effective-mode }}
           PREVIEW_URL: ${{ steps.preview.outputs.preview-url }}
           PREVIEW_ALIAS_URL: ${{ steps.preview.outputs.preview-alias-url }}
-        run: |
+        run: |-
           [[ "${EFFECTIVE_MODE}" == "preview" ]]
           [[ "${PREVIEW_URL}" == "https://version-worker.example.workers.dev" ]]
-          [[ "${PREVIEW_ALIAS_URL}" == "https://pr-42-worker.example.workers.dev" ]]
+          [[ "${PREVIEW_ALIAS_URL}" == \
+            "https://pr-42-worker.example.workers.dev" ]]
       - name: Test dry-run fallback action
         id: dry-run
-        uses: ./ # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ yet.
+        uses: $/
         with:
           mode: preview-or-dry-run
           working-directory: tests/fixtures/worker
-          config: wrangler.jsonc
+          worker: worker
           preview-alias: pr-42
       - name: Check dry-run output
         env:
@@ -84,80 +90,70 @@ jobs:
         run: test "${EFFECTIVE_MODE}" = "dry-run"
       - name: Test production action
         id: production
-        uses: ./ # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ yet.
+        uses: $/
         with:
           mode: production
           working-directory: tests/fixtures/worker
-          config: wrangler.jsonc
+          worker: worker
           cloudflare-account-id: account
           cloudflare-api-token: token
       - name: Check production outputs
         env:
           EFFECTIVE_MODE: ${{ steps.production.outputs.effective-mode }}
-          DEPLOYMENT_TARGETS: ${{ steps.production.outputs.deployment-targets }}
-        run: |
+          VERSION_ID: ${{ steps.production.outputs.version-id }}
+          DEPLOYMENT_ID: ${{ steps.production.outputs.deployment-id }}
+          TRIGGERS_DEPLOYED: ${{ steps.production.outputs.triggers-deployed }}
+        run: |-
           [[ "${EFFECTIVE_MODE}" == "production" ]]
-          [[ "${DEPLOYMENT_TARGETS}" == '["https://one.example.com","example.com/*","schedule: 0 0 * * *"]' ]]
-  wrangler-integration:
-    name: Wrangler Integration (${{ matrix.wrangler-version }})
-    runs-on: ubuntu-24.04
+          [[ "${VERSION_ID}" == '11111111-1111-4111-8111-111111111111' ]]
+          [[ "${DEPLOYMENT_ID}" == '22222222-2222-4222-8222-222222222222' ]]
+          [[ "${TRIGGERS_DEPLOYED}" == false ]]
+  cf-integration:
+    name: cf Integration
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
-    env:
-      MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}
-      MISE_NODE_VERSION: "22"
-      MISE_WRANGLER_VERSION: ${{ matrix.wrangler-version }}
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        wrangler-version:
-          - "4.21.0"
-          - latest
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Install mise
-        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        uses: jdx/mise-action@v5.7.1
         with:
-          version: 2026.9.12
-          working_directory: ${{ runner.temp }}
-          install_args: node wrangler
-          cache_key: wrangler-integration-{{platform}}-mise-{{version}}-node-{{env.MISE_NODE_VERSION}}-wrangler-{{env.MISE_WRANGLER_VERSION}}
-      - name: Run Wrangler dry run
-        id: wrangler
-        uses: ./ # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ yet.
+          version: 2026.12.20
+          install_args: node bun jq
+      - name: Build real fixture with pinned cf
+        run: mise run --skip-tools integration:build
+      - name: Validate prebuilt Worker with the action
+        id: cf
+        uses: $/
         with:
           mode: dry-run
           working-directory: tests/fixtures/worker
-          config: wrangler.jsonc
-      - name: Check dry-run output
+          worker: worker
+      # integration:verify rebuilds the fixture as Preview output, so dry-run
+      # first.
+      - name: Dry-run both production strategies with real cf
+        run: mise run --skip-tools integration:dry-run
+      - name: Check output and verify real cf behavior
         env:
-          EFFECTIVE_MODE: ${{ steps.wrangler.outputs.effective-mode }}
-        run: test "${EFFECTIVE_MODE}" = "dry-run"
-  ci-check:
-    name: CI Check
-    needs:
-      - lint
-      - test
-      - wrangler-integration
-    if: ${{ !cancelled() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - run: exit 1
+          EFFECTIVE_MODE: ${{ steps.cf.outputs.effective-mode }}
+        run: |-
+          test "${EFFECTIVE_MODE}" = dry-run
+          mise run --skip-tools integration:verify
   actions-timeline:
     name: Generate Actions Timeline
     needs:
-      - ci-check
+      - lint
+      - test
+      - cf-integration
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
-      actions: read # for actions-timeline
+      actions: read  # for actions-timeline
     steps:
       - name: actions-timeline
-        uses: Kesin11/actions-timeline@57fc93f20c6da7fbc14063c6d24a2a5627c799ad # v3.2.0
+        uses: Kesin11/actions-timeline@v4.0.0

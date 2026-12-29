@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+#MISE description="Run the action entry points against the real prebuilt fixture."
+
+set -euo pipefail
+
+readonly repo_root="${MISE_PROJECT_ROOT:?}"
+temporary_directory="$(mktemp -d)"
+readonly temporary_directory
+trap 'rm -rf -- "${temporary_directory}"' EXIT
+
+# Keep inherited action inputs, credentials, and outputs out of local test runs.
+export GITHUB_WORKSPACE="${repo_root}"
+export RUNNER_TEMP="${temporary_directory}"
+export GITHUB_OUTPUT="${temporary_directory}/action.output"
+export GITHUB_STEP_SUMMARY="${temporary_directory}/action.summary"
+export INPUT_MODE=dry-run INPUT_WORKING_DIRECTORY=tests/fixtures/worker
+export INPUT_WORKER=worker INPUT_BUILD_MODE=production
+export INPUT_CLOUDFLARE_ACCOUNT_ID='' INPUT_CLOUDFLARE_API_TOKEN=''
+export INPUT_PRODUCTION_STRATEGY=versions
+export INPUT_SECRETS_JSON='' INPUT_DEPLOY_TRIGGERS=false
+export CLOUDFLARE_ACCOUNT_ID='' CLOUDFLARE_API_TOKEN=''
+
+cd "${repo_root}/tests/fixtures/worker"
+
+"${repo_root}/src/check-cf.sh"
+"${repo_root}/src/deploy.sh"
+export INPUT_PRODUCTION_STRATEGY=deploy
+"${repo_root}/src/deploy.sh"
+# The pinned cf must accept --no-provision, which the action passes for provision: 'false'.
+INPUT_PROVISION=false "${repo_root}/src/deploy.sh"
+# Exercise the real cf structured deploy contract without authenticating.
+WRANGLER_OUTPUT_FILE_PATH="${temporary_directory}/deploy.jsonl" \
+	./node_modules/.bin/cf deploy --prebuilt --mode production --worker worker --dry-run
+jq --slurp --exit-status '
+	map(select(.type == "deploy")) | length == 1 and
+	.[0].worker_name == "worker" and .[0].version_id == null
+' "${temporary_directory}/deploy.jsonl"
+# The action passes its Durable Object code update inputs to these commands in production.
+WRANGLER_OUTPUT_FILE_PATH="${temporary_directory}/code-update.jsonl" \
+	./node_modules/.bin/cf deploy --prebuilt --mode production --worker worker --dry-run \
+	--durable-objects-code-update-mode deferred --durable-objects-code-update-max-delay 3600.5
+./node_modules/.bin/cf workers deployments create --worker worker --strategy percentage \
+	--versions '[{"version_id":"11111111-1111-4111-8111-111111111111","percentage":100}]' \
+	--durable-objects-code-update-mode deferred --durable-objects-code-update-max-delay 3600.5 --dry-run \
+	>"${temporary_directory}/deployment-request.json"
+jq --exit-status '.body.code_update_strategy == {mode: "deferred", max_delay: 3600.5}' \
+	"${temporary_directory}/deployment-request.json"
+grep -Fx 'effective-mode=dry-run' "${GITHUB_OUTPUT}"

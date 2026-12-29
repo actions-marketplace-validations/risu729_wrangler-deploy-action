@@ -1,5 +1,5 @@
 name: Release
-on:
+'on':
   push:
     branches:
       - main
@@ -13,33 +13,35 @@ defaults:
 jobs:
   release:
     name: Release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
-      contents: write # semantic-release creates tags and GitHub releases
+      contents: write  # semantic-release creates tags and GitHub releases
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Install mise
-        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        uses: jdx/mise-action@v5.7.1
         with:
-          version: 2026.9.12
+          version: 2026.12.20
+          # Release tools must not restore a potentially poisoned cache.
+          cache: false
       - name: Release
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: semantic-release
+        run: mise run --skip-tools release
   actions-timeline:
     name: Generate Actions Timeline
     needs:
       - release
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
-      actions: read # actions-timeline reads workflow run metadata
+      actions: read  # actions-timeline reads workflow run metadata
     steps:
       - name: actions-timeline
-        uses: Kesin11/actions-timeline@57fc93f20c6da7fbc14063c6d24a2a5627c799ad # v3.2.0
+        uses: Kesin11/actions-timeline@v4.0.0

@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+set -euo pipefail
+method='' destination='' url='' max_time=''
+while (($#)); do
+	case "$1" in
+	--request)
+		method="$2"
+		shift 2
+		;;
+	--output)
+		destination="$2"
+		shift 2
+		;;
+	--header)
+		header_mode="$(stat -c '%a' "${2#@}")"
+		[[ ${header_mode} == 600 ]]
+		shift 2
+		;;
+	--max-time)
+		max_time="$2"
+		shift 2
+		;;
+	--data-binary | --connect-timeout | --max-filesize | --max-redirs | --proto | --write-out) shift 2 ;;
+	-q | --silent | --show-error) shift ;;
+	*)
+		url="$1"
+		shift
+		;;
+	esac
+done
+# Composite-action smoke tests do not use Bats' optional observation state.
+# Default only synthetic state beside the private response, covered by Action cleanup.
+: "${FAKE_CURL_LOG:=/dev/null}"
+: "${FAKE_DEPLOYMENT_STATE:=${destination%/*}/fake-deployment.state}"
+: "${FAKE_CURL_STATE:=${destination%/*}/fake-preview.state}"
+printf '%s %s\n' "${method}" "${url}" >>"${FAKE_CURL_LOG}"
+# Optional synthetic request latency on the fake clock.
+if [[ -n ${FAKE_CURL_LATENCY_MS:-} && -n ${FAKE_CLOCK:-} ]]; then
+	clock="$(cat "${FAKE_CLOCK}")"
+	printf '%s' "$((clock + FAKE_CURL_LATENCY_MS))" >"${FAKE_CLOCK}"
+fi
+if [[ ${url} == */domains/changeset?replace_state=true ]]; then
+	[[ ${method} == POST ]]
+	count=0
+	[[ ! -f ${FAKE_CURL_STATE} ]] || count="$(cat "${FAKE_CURL_STATE}")"
+	count=$((count + 1))
+	printf '%s' "${count}" >"${FAKE_CURL_STATE}"
+	body='{"success":true,"errors":[],"result":{"added":[],"updated":[{"hostname":"example.com","service":"worker","modified":false,"enabled":true,"previews_enabled":false}],"removed":[],"conflicting":[]}}'
+	status=200
+	case "${FAKE_DOMAIN_API:-}" in
+	forbidden)
+		status=403
+		body='{"success":false,"errors":[{"code":10000,"message":"sensitive-provider-message"},{"code":"secret-string"},{"code":1.5},{"code":-1},{"code":1000000000}]}'
+		;;
+	malformed-error)
+		status=502
+		body='secret-non-json-body'
+		;;
+	excess-errors)
+		status=429
+		body="$(jq -nc '{errors:[range(11)|{code:10000,message:"sensitive-provider-message"}]}')"
+		;;
+	network) exit 1 ;;
+	malformed) body='invalid-json' ;;
+	missing-array) body="$(jq 'del(.result.removed)' <<<"${body}")" ;;
+	empty) body="$(jq '.result.updated=[]' <<<"${body}")" ;;
+	modified) body="$(jq '.result.updated[0].modified=true' <<<"${body}")" ;;
+	malformed-flags) body="$(jq '.result.updated[0].enabled=null | .result.updated[0].previews_enabled="yes"' <<<"${body}")" ;;
+	wrong-worker) body="$(jq '.result.updated[0].service="other"' <<<"${body}")" ;;
+	wrong-host) body="$(jq '.result.updated[0].hostname="other.com"' <<<"${body}")" ;;
+	removed) body="$(jq '.result.removed=[{"hostname":"old.com"}]' <<<"${body}")" ;;
+	conflict) body="$(jq '.result.conflicting=[{"hostname":"example.com"}]' <<<"${body}")" ;;
+	late-conflict)
+		if ((count >= 2)); then body="$(jq '.result.conflicting=[{"hostname":"example.com"}]' <<<"${body}")"; fi
+		;;
+	added | persistent-added)
+		if ((count < 3)) || [[ ${FAKE_DOMAIN_API} == persistent-added ]]; then
+			body="$(jq '.result.added=.result.updated | .result.updated=[]' <<<"${body}")"
+		fi
+		;;
+	*) ;; # Other scenarios keep the default response.
+	esac
+	printf '%s' "${body}" >"${destination}"
+	printf '%s' "${status}"
+	exit 0
+fi
+if [[ ${url} == */script-settings ]]; then
+	[[ ${method} == GET && ${url} == 'https://api.cloudflare.com/client/v4/accounts/account/workers/scripts/worker/script-settings' ]]
+	count=0
+	[[ ! -f ${FAKE_DEPLOYMENT_STATE}.settings ]] || count="$(cat "${FAKE_DEPLOYMENT_STATE}.settings")"
+	count=$((count + 1))
+	printf '%s' "${count}" >"${FAKE_DEPLOYMENT_STATE}.settings"
+	status=200
+	disabled='{"enabled":false,"head_sampling_rate":1,"logs":{"enabled":false,"head_sampling_rate":1,"invocation_logs":true,"persist":true}}'
+	declared='{"enabled":true,"head_sampling_rate":1,"issues":{"enabled":true},"logs":{"enabled":true,"head_sampling_rate":1,"invocation_logs":true,"persist":true}}'
+	observability="${disabled}"
+	case "${FAKE_SCRIPT_SETTINGS:-}" in
+	declared) observability="${declared}" ;;
+	lagging) ((count < 3)) || observability="${declared}" ;;
+	absent) observability=null ;;
+	custom) observability="${FAKE_SCRIPT_SETTINGS_OBSERVABILITY:?}" ;;
+	*) ;; # Other scenarios keep the default response.
+	esac
+	body="$(jq -nc --argjson observability "${observability}" \
+		'{success:true,errors:[],result:({logpush:false,tail_consumers:null,tags:[]} + if $observability == null then {} else {observability:$observability} end)}')"
+	case "${FAKE_SCRIPT_SETTINGS:-}" in
+	forbidden)
+		status=403
+		body='{"success":false,"errors":[{"code":10000,"message":"sensitive-provider-message"}]}'
+		;;
+	malformed) body='bad-json' ;;
+	invalid-observability) body="$(jq -c '.result.observability="sensitive-provider-message"' <<<"${body}")" ;;
+	false-success) body="$(jq -c '.success=false' <<<"${body}")" ;;
+	network) exit 1 ;;
+	*) ;; # Other scenarios keep the default response.
+	esac
+	printf '%s' "${body}" >"${destination}"
+	printf '%s' "${status}"
+	exit 0
+fi
+if [[ ${url} == 'https://api.cloudflare.com/client/v4/accounts/account/workers/scripts/worker/deployments' ]]; then
+	[[ ${method} == GET ]]
+	printf '%s\n' "${max_time}" >>"${FAKE_DEPLOYMENT_STATE}.timeouts"
+	status=200
+	body='{"success":true,"errors":[],"result":{"deployments":[{"id":"22222222-2222-4222-8222-222222222222","created_on":"2026-11-14T06:53:12.123456Z","author_email":"sensitive-author@example.com","annotations":{"workers/message":"sensitive-provider-message"},"strategy":"percentage","versions":[{"version_id":"11111111-1111-4111-8111-111111111111","percentage":100}]}]}}'
+	previous='.result.deployments[0].id="33333333-3333-4333-8333-333333333333" | .result.deployments[0].created_on="2026-11-14T06:40:00Z" | .result.deployments[0].versions[0].version_id="44444444-4444-4444-8444-444444444444"'
+	count=0
+	[[ ! -f ${FAKE_DEPLOYMENT_STATE}.current ]] || count="$(cat "${FAKE_DEPLOYMENT_STATE}.current")"
+	count=$((count + 1))
+	printf '%s' "${count}" >"${FAKE_DEPLOYMENT_STATE}.current"
+	case "${FAKE_CURRENT_DEPLOYMENT:-}" in
+	lagging) ((count >= 3)) || body="$(jq "${previous}" <<<"${body}")" ;;
+	previous) body="$(jq "${previous}" <<<"${body}")" ;;
+	previous-then-timeout | previous-then-forbidden)
+		if ((count == 1)); then body="$(jq "${previous}" <<<"${body}")"; elif [[ ${FAKE_CURRENT_DEPLOYMENT} == previous-then-forbidden ]]; then
+			status=403
+			body='{"success":false,"errors":[{"code":10000,"message":"sensitive-provider-message"}]}'
+		else
+			printf 'sensitive-provider-message' >"${destination}"
+			printf '30000' >"${FAKE_CLOCK}"
+			exit 28
+		fi
+		;;
+	previous-then-late)
+		if ((count == 1)); then body="$(jq "${previous}" <<<"${body}")"; else
+			body="$(jq '.result.deployments[0].id="sensitive-provider-message"' <<<"${body}")"
+			printf '30000' >"${FAKE_CLOCK}"
+		fi
+		;;
+	bad-id) body="$(jq '.result.deployments[0].id="sensitive-provider-message"' <<<"${body}")" ;;
+	bad-versions) body="$(jq '.result.deployments[0].versions=["sensitive-provider-message"]' <<<"${body}")" ;;
+	bad-version-id) body="$(jq '.result.deployments[0].versions[0].version_id="sensitive-provider-message"' <<<"${body}")" ;;
+	bad-created-on) body="$(jq "${previous}"' | .result.deployments[0].created_on="sensitive-provider-message"' <<<"${body}")" ;;
+	wrong-id) body="$(jq '.result.deployments[0].id="33333333-3333-4333-8333-333333333333"' <<<"${body}")" ;;
+	wrong-version) body="$(jq '.result.deployments[0].versions[0].version_id="33333333-3333-4333-8333-333333333333"' <<<"${body}")" ;;
+	wrong-percentage) body="$(jq '.result.deployments[0].versions[0].percentage=50' <<<"${body}")" ;;
+	empty) body="$(jq '.result.deployments=[]' <<<"${body}")" ;;
+	malformed) body='bad-json' ;;
+	collection-multiple-json) body="${body}${body}" ;;
+	forbidden) status=403 ;;
+	missing)
+		status=404
+		body='{"success":false,"errors":[{"code":10336}]}'
+		;;
+	network) exit 1 ;;
+	late) printf '30000' >"${FAKE_CLOCK}" ;;
+	timeout)
+		printf '30000' >"${FAKE_CLOCK}"
+		exit 28
+		;;
+	*) ;; # Other scenarios keep the default response.
+	esac
+	printf '%s' "${body}" >"${destination}"
+	printf '%s' "${status}"
+	exit 0
+fi
+if [[ ${url} == */workers/scripts/worker/deployments/* ]]; then
+	[[ ${method} == GET && ${url} == 'https://api.cloudflare.com/client/v4/accounts/account/workers/scripts/worker/deployments/22222222-2222-4222-8222-222222222222' ]]
+	count=0
+	[[ ! -f ${FAKE_DEPLOYMENT_STATE} ]] || count="$(cat "${FAKE_DEPLOYMENT_STATE}")"
+	count=$((count + 1))
+	printf '%s' "${count}" >"${FAKE_DEPLOYMENT_STATE}"
+	printf '%s\n' "${max_time}" >>"${FAKE_DEPLOYMENT_STATE}.timeouts"
+	scenario="${FAKE_DEPLOYMENT_API:-${FAKE_CF_OUTPUT:-}}"
+	[[ ${FAKE_CF_FAILURE:-} != get && ${scenario} != network ]] || exit 1
+	status=200
+	body='{"success":true,"errors":[],"result":{"id":"22222222-2222-4222-8222-222222222222","strategy":"percentage","versions":[{"version_id":"11111111-1111-4111-8111-111111111111","percentage":100}]}}'
+	case "${scenario}" in
+	delayed | near-boundary)
+		if ((count < 3)) || [[ ${scenario} == near-boundary && ${count} == 1 ]]; then
+			status=404
+			body='{"success":false,"errors":[{"code":10336,"message":"sensitive-provider-message"}]}'
+		fi
+		if [[ ${scenario} == near-boundary ]]; then
+			if ((count == 1)); then printf '28999' >"${FAKE_CLOCK}"; else
+				status=200
+				body='{"success":true,"errors":[],"result":{"id":"22222222-2222-4222-8222-222222222222","strategy":"percentage","versions":[{"version_id":"11111111-1111-4111-8111-111111111111","percentage":100}]}}'
+			fi
+		fi
+		;;
+	missing)
+		status=404
+		body='{"success":false,"errors":[{"code":10336}]}'
+		;;
+	wrong-missing)
+		status=404
+		body='{"success":false,"errors":[{"code":10007}]}'
+		;;
+	mixed-errors)
+		status=404
+		body='{"success":false,"errors":[{"code":10336},{"code":10000}]}'
+		;;
+	string-code)
+		status=404
+		body='{"success":false,"errors":[{"code":"10336"}]}'
+		;;
+	malformed-missing)
+		status=404
+		body='bad-json'
+		;;
+	unauthorized)
+		status=401
+		body='{"success":false,"errors":[{"code":10336}]}'
+		;;
+	forbidden)
+		status=403
+		body='{"success":false,"errors":[{"code":10336}]}'
+		;;
+	rate-limit)
+		status=429
+		body='{"success":false,"errors":[{"code":10336}]}'
+		;;
+	server)
+		status=500
+		body='{"success":false,"errors":[{"code":10336}]}'
+		;;
+	redirect) status=302 ;;
+	malformed) body='bad-json' ;;
+	wrong-id) body="$(jq '.result.id="33333333-3333-4333-8333-333333333333"' <<<"${body}")" ;;
+	wrong-readback-version) body="$(jq '.result.versions[0].version_id="33333333-3333-4333-8333-333333333333"' <<<"${body}")" ;;
+	wrong-percentage | wrong-readback-percentage) body="$(jq '.result.versions[0].percentage=50' <<<"${body}")" ;;
+	wrong-strategy) body="$(jq '.result.strategy="other"' <<<"${body}")" ;;
+	multiple-versions) body="$(jq '.result.versions += [.result.versions[0]]' <<<"${body}")" ;;
+	non-array) body="$(jq '.result.versions={}' <<<"${body}")" ;;
+	empty-errors)
+		status=404
+		body='{"success":false,"errors":[]}'
+		;;
+	multiple-json) body="${body}${body}" ;;
+	missing-multiple-json)
+		status=404
+		body='{"success":false,"errors":[{"code":10336}]}{"success":false,"errors":[{"code":10336}]}'
+		;;
+	false-success) body="$(jq '.success=false' <<<"${body}")" ;;
+	late-success) printf '30000' >"${FAKE_CLOCK}" ;;
+	request-timeout)
+		printf '30000' >"${FAKE_CLOCK}"
+		exit 28
+		;;
+	*) ;; # Other scenarios keep the default response.
+	esac
+	printf '%s' "${body}" >"${destination}"
+	printf '%s' "${status}"
+	exit 0
+fi
+scenario="${FAKE_PREVIEW_API:-}"
+[[ ${scenario} == network ]] && exit 1
+status=200
+body='{"success":true,"result":{}}'
+# Lagging scenarios answer stale reads twice before the uploaded state appears.
+reads=0
+if [[ ${scenario} == lagging-preview || ${scenario} == lagging-deployment ]]; then
+	[[ ! -f ${FAKE_CURL_STATE}.reads ]] || reads="$(cat "${FAKE_CURL_STATE}.reads")"
+	reads=$((reads + 1))
+	printf '%s' "${reads}" >"${FAKE_CURL_STATE}.reads"
+fi
+if [[ ${scenario} == lagging-preview ]] && ((reads <= 2)); then
+	status=404
+	body='{"success":false,"errors":[{"code":10025}]}'
+elif [[ ${scenario} == forbidden || (${scenario} == readback-failure && -f ${FAKE_CURL_STATE}) || (${scenario} == delete-failure && ${method} == DELETE) ]]; then
+	status=403
+	body='{"success":false,"errors":[{"code":10000}]}'
+elif [[ ${scenario} == malformed ]]; then
+	body='bad-json'
+elif [[ ${scenario} == missing-worker ]]; then
+	status=404
+	body='{"success":false,"errors":[{"code":10007}]}'
+elif [[ ${scenario} == missing || (-f ${FAKE_CURL_STATE} && ${scenario} != still-present) ]]; then
+	status=404
+	body='{"success":false,"errors":[{"code":10025}]}'
+elif [[ ${method} == DELETE ]]; then
+	touch "${FAKE_CURL_STATE}"
+elif [[ ${url} == */deployments/latest ]]; then
+	id=deployment-456
+	[[ ${scenario} == wrong-deployment ]] && id=other
+	[[ ${scenario} == lagging-deployment ]] && ((reads <= 3)) && id=previous
+	body="$(jq -nc --arg id "${id}" '{success:true,result:{id:$id,urls:["https://deployment-worker.example.workers.dev"]}}')"
+else
+	name=pr-42 id=preview-123 url=https://pr-42-worker.example.workers.dev
+	[[ ${scenario} == wrong-name ]] && name=other
+	[[ ${scenario} == wrong-id ]] && id=other
+	[[ ${scenario} == wrong-url ]] && url=https://other.example.workers.dev
+	body="$(jq -nc --arg name "${name}" --arg id "${id}" --arg url "${url}" '{success:true,result:{id:$id,name:$name,slug:$name,urls:[$url]}}')"
+fi
+printf '%s' "${body}" >"${destination}"
+printf '%s' "${status}"

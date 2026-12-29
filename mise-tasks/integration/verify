@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+#MISE description="Check that cf preserves the artifact and rejects mismatched build output."
+
+set -euo pipefail
+
+readonly repo_root="${MISE_PROJECT_ROOT:?}"
+temporary_directory="$(mktemp -d)"
+readonly temporary_directory
+trap 'rm -rf -- "${temporary_directory}"' EXIT
+
+# Keep inherited action inputs, credentials, and outputs out of local test runs.
+export GITHUB_WORKSPACE="${repo_root}"
+export RUNNER_TEMP="${temporary_directory}"
+export GITHUB_OUTPUT="${temporary_directory}/action.output"
+export GITHUB_STEP_SUMMARY="${temporary_directory}/action.summary"
+export INPUT_MODE=dry-run INPUT_WORKING_DIRECTORY=tests/fixtures/worker
+export INPUT_WORKER=worker INPUT_BUILD_MODE=production
+export INPUT_CLOUDFLARE_ACCOUNT_ID='' INPUT_CLOUDFLARE_API_TOKEN=''
+export INPUT_PRODUCTION_STRATEGY=versions
+export INPUT_SECRETS_JSON='' INPUT_DEPLOY_TRIGGERS=false
+export CLOUDFLARE_ACCOUNT_ID='' CLOUDFLARE_API_TOKEN=''
+
+cd "${repo_root}/tests/fixtures/worker"
+
+sha256sum --check .cloudflare/build.sha256
+
+for strategy in versions deploy; do
+	export INPUT_PRODUCTION_STRATEGY="${strategy}" INPUT_BUILD_MODE=staging
+	if "${repo_root}/src/deploy.sh" >"${temporary_directory}/mode.log" 2>&1; then
+		echo 'Expected cf to reject the mismatched mode.' >&2
+		exit 1
+	fi
+	cat "${temporary_directory}/mode.log"
+	grep -F 'The Build Output was created with mode' "${temporary_directory}/mode.log"
+done
+
+export INPUT_BUILD_MODE=production
+# cf previews deploy leaves Preview output behind, and production must reject it.
+# Without credentials, reproduce that output with the variable cf sets internally.
+CLOUDFLARE_PREVIEW_BUILD=true bun run cf build
+jq -e '.buildContext.isPreview == true and .buildContext.mode == "production"' .cloudflare/output/v1/config.json
+for strategy in versions deploy; do
+	export INPUT_PRODUCTION_STRATEGY="${strategy}"
+	if "${repo_root}/src/deploy.sh" >"${temporary_directory}/preview-mode.log" 2>&1; then
+		echo 'Expected cf to reject Preview output for a production version.' >&2
+		exit 1
+	fi
+	cat "${temporary_directory}/preview-mode.log"
+	grep -F 'Preview' "${temporary_directory}/preview-mode.log"
+done
